@@ -1,14 +1,24 @@
 import os
 
-os.environ.setdefault("JWT_SECRET", "test-secret-not-for-production")
+# Force safe test settings BEFORE the app is imported (env vars beat .env).
+os.environ["JWT_SECRET"] = "test-secret-not-for-production-use-1234567890"
+os.environ["ENVIRONMENT"] = "test"
+os.environ["RATE_LIMIT_ENABLED"] = "false"
+os.environ["RESEND_API_KEY"] = ""
+os.environ["ADMIN_EMAIL"] = ""
+os.environ["ADMIN_PASSWORD"] = ""
 
 import pytest
+from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 import app.models  # noqa: F401,E402
-from app.db import Base  # noqa: E402
+import app.models_auth  # noqa: F401,E402
+from app import email_service  # noqa: E402
+from app.db import Base, get_db  # noqa: E402
+from app.main import app as fastapi_app  # noqa: E402
 
 
 @pytest.fixture()
@@ -25,3 +35,15 @@ def db():
     finally:
         session.close()
         engine.dispose()
+
+
+@pytest.fixture()
+def client(db):
+    def override_get_db():
+        yield db
+
+    fastapi_app.dependency_overrides[get_db] = override_get_db
+    email_service.outbox.clear()
+    yield TestClient(fastapi_app)  # no `with`: lifespan (real DB) is not started
+    fastapi_app.dependency_overrides.clear()
+    email_service.outbox.clear()
