@@ -11,6 +11,15 @@ class Settings(BaseSettings):
     jwt_secret: str
     jwt_algorithm: str = "HS256"
     access_token_minutes: int = 30
+    verify_token_minutes: int = 60 * 24
+    reset_token_minutes: int = 30
+
+    frontend_base_url: str = "http://localhost:3000"
+    email_from: str = "PaySplit <onboarding@resend.dev>"
+    rate_limit_enabled: bool = True
+
+    admin_email: str = ""
+    admin_password: str = ""
 
     paystack_secret_key: str = ""
     dojah_app_id: str = ""
@@ -19,3 +28,6 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+
+if settings.environment == "production" and len(settings.jwt_secret) < 32:
+    raise RuntimeError("JWT_SECRET must be at least 32 characters in production")
