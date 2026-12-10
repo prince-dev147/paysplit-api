@@ -1,3 +1,4 @@
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -26,8 +27,11 @@ class Settings(BaseSettings):
     flutterwave_webhook_hash: str = ""
     payout_mode: str = "live"  # live | simulated (demo only, clearly labelled)
 
-    dojah_app_id: str = ""
-    dojah_secret_key: str = ""
+    # Prembly KYC configuration
+    prembly_base_url: str = "https://api.prembly.com"
+    prembly_secret_key: str = ""
+    prembly_public_key: str = ""
+
     resend_api_key: str = ""
 
 
