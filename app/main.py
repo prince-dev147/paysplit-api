@@ -1,3 +1,4 @@
+
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -12,7 +13,16 @@ from app.db import Base, SessionLocal, engine
 from app.ledger import ensure_system_accounts
 from app.limiter import limiter
 from app.routers import (
-    auth, beneficiaries, dashboard, profile, rules, splits, transactions, wallets, webhooks,
+    auth,
+    beneficiaries,
+    dashboard,
+    kyc,
+    profile,
+    rules,
+    splits,
+    transactions,
+    wallets,
+    webhooks,
 )
 from app.seed import seed_admin
 
@@ -50,8 +60,16 @@ app.add_middleware(
 )
 
 for router in (
-    auth.router, profile.router, dashboard.router, wallets.router, beneficiaries.router,
-    rules.router, splits.router, transactions.router, webhooks.router,
+    auth.router,
+    kyc.router,
+    profile.router,
+    dashboard.router,
+    wallets.router,
+    beneficiaries.router,
+    rules.router,
+    splits.router,
+    transactions.router,
+    webhooks.router,
 ):
     app.include_router(router)
 
