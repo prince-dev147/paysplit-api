@@ -1,8 +1,8 @@
 
 """Prembly identity-verification adapter.
 
-This module communicates with Prembly from the backend.
-It does not store identity numbers or log them.
+All identity verification requests are made server-side.
+Identity numbers and identity-record data are never logged or persisted here.
 """
 
 import re
@@ -13,6 +13,10 @@ from app.config import settings
 from app.providers.base import ProviderError, ProviderUncertain
 
 
+class PremblyServiceError(ProviderError):
+    """Prembly credentials, billing, or service configuration needs attention."""
+
+
 class PremblyProvider:
     def __init__(self):
         self.base_url = settings.prembly_base_url.rstrip("/")
@@ -20,10 +24,12 @@ class PremblyProvider:
 
     def _verify(self, endpoint: str, id_number: str) -> dict:
         if not self.secret_key:
-            raise ProviderError("Prembly secret key is not configured")
+            raise PremblyServiceError(
+                "Prembly secret key is not configured."
+            )
 
-        if not re.fullmatch(r"\d{11}", id_number):
-            raise ProviderError("Identity number must contain exactly 11 digits")
+        if not isinstance(id_number, str) or not re.fullmatch(r"\d{11}", id_number):
+            raise ProviderError("Identity number must contain exactly 11 digits.")
 
         headers = {
             "X-API-Key": self.secret_key,
@@ -38,14 +44,22 @@ class PremblyProvider:
                 json={"number": id_number},
                 timeout=15.0,
             )
-        except (httpx.TimeoutException, httpx.NetworkError) as exc:
+        except httpx.HTTPError as exc:
             raise ProviderUncertain(
-                "Prembly could not be reached. Verification outcome is unknown."
+                "Prembly could not be reached. The outcome is unknown."
             ) from exc
 
-        if response.status_code in (429, 500, 502, 503, 504):
+        # These responses indicate a temporary or uncertain provider outcome.
+        if response.status_code in {408, 425, 429, 500, 502, 503, 504}:
             raise ProviderUncertain(
-                f"Prembly temporarily returned HTTP {response.status_code}"
+                f"Prembly temporarily returned HTTP {response.status_code}."
+            )
+
+        # These responses indicate an integration, credential, or billing issue.
+        if not response.is_success:
+            raise PremblyServiceError(
+                f"Prembly rejected the integration request with HTTP "
+                f"{response.status_code}."
             )
 
         try:
@@ -55,45 +69,93 @@ class PremblyProvider:
                 "Prembly returned an unreadable response."
             ) from exc
 
-        if not response.is_success:
-            message = result.get("message", "Prembly rejected the request")
-            raise ProviderError(message)
-
-        response_code = str(result.get("response_code", ""))
-
-        if response_code in ("02", "99"):
+        if not isinstance(result, dict):
             raise ProviderUncertain(
-                result.get("message", "Prembly could not complete verification")
+                "Prembly returned an unexpected response format."
+            )
+
+        response_code = result.get("response_code")
+
+        if response_code is None:
+            raise ProviderUncertain(
+                "Prembly response did not contain a response code."
+            )
+
+        response_code = str(response_code).strip()
+
+        # Prembly's verification response codes.
+        if response_code in {"02", "99"}:
+            raise ProviderUncertain(
+                "Prembly could not complete verification."
+            )
+
+        if response_code in {"03", "04", "05", "06", "08"}:
+            raise PremblyServiceError(
+                "Prembly requires service, billing, or request attention."
+            )
+
+        if response_code in {"01", "07"}:
+            raise ProviderError(
+                "The identity could not be verified."
             )
 
         if response_code != "00":
-            raise ProviderError(
-                result.get("message", "Identity verification was not successful")
+            raise ProviderUncertain(
+                "Prembly returned an unrecognised response code."
             )
 
-        verification = result.get("verification") or {}
+        # A successful verification response must also have status=True.
+        if result.get("status") is not True:
+            raise ProviderUncertain(
+                "Prembly returned an inconsistent verification response."
+            )
+
+        verification = result.get("verification")
+
+        if verification is not None and not isinstance(verification, dict):
+            raise ProviderUncertain(
+                "Prembly returned an invalid verification object."
+            )
+
+        verification = verification or {}
         verification_status = verification.get("status")
 
-        if verification_status != "VERIFIED":
-            raise ProviderError("Prembly did not confirm this identity as verified")
+        # Some endpoint examples omit this object. If present, however,
+        # its status must agree with the successful response code.
+        if verification_status is not None:
+            if verification_status != "VERIFIED":
+                raise ProviderError(
+                    "Prembly did not confirm this identity as verified."
+                )
+
+        # The documented verification endpoints return a data object.
+        # We inspect its type but deliberately do not return or store it.
+        if not isinstance(result.get("data"), dict):
+            raise ProviderUncertain(
+                "Prembly returned an incomplete verification response."
+            )
+
+        reference = verification.get("reference") or result.get("reference_id")
+
+        if not isinstance(reference, str):
+            reference = None
 
         return {
             "verified": True,
             "provider": "prembly",
-            "reference": verification.get("reference"),
-            "verification_status": verification_status,
-            "message": result.get("message", "Verification successful"),
+            "reference": reference,
+            "verification_status": "VERIFIED",
         }
 
     def verify_bvn(self, bvn: str) -> dict:
-        """Verify an 11-digit BVN using Prembly."""
+        """Verify an 11-digit BVN."""
         return self._verify(
             "/api/v1/verification/api/bvn/",
             bvn,
         )
 
     def verify_nin(self, nin: str) -> dict:
-        """Verify an 11-digit NIN using Prembly NIN Level 2."""
+        """Verify an 11-digit NIN using NIN Level 2."""
         return self._verify(
             "/api/v1/verification/api/nin_level_2/",
             nin,
