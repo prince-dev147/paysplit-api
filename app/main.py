@@ -11,7 +11,9 @@ from app.config import settings
 from app.db import Base, SessionLocal, engine
 from app.ledger import ensure_system_accounts
 from app.limiter import limiter
-from app.routers import auth
+from app.routers import (
+    auth, beneficiaries, dashboard, profile, rules, splits, transactions, wallets,
+)
 from app.seed import seed_admin
 
 
@@ -27,8 +29,11 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(
     title=settings.app_name,
-    version="0.1.0",
-    description="PaySplit: automatically split salary into wallets and beneficiaries.",
+    version="0.2.0",
+    description=(
+        "PaySplit: automatically split salary into wallets and beneficiaries. "
+        "All amounts are integer kobo; percentages are basis points (10% = 1000)."
+    ),
     lifespan=lifespan,
 )
 
@@ -44,7 +49,11 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-app.include_router(auth.router)
+for router in (
+    auth.router, profile.router, dashboard.router, wallets.router,
+    beneficiaries.router, rules.router, splits.router, transactions.router,
+):
+    app.include_router(router)
 
 
 @app.get("/health", tags=["system"])
