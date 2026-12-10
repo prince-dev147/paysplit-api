@@ -13,6 +13,7 @@ from app.models import (
     AuditLog,
     KycStatus,
     KycVerification,
+    Notification,
     Role,
     User,
 )
@@ -31,6 +32,7 @@ def require_admin(admin: User = Depends(get_current_user)) -> User:
             status_code=403,
             detail="Administrator access required.",
         )
+
     return admin
 
 
@@ -39,6 +41,7 @@ def get_pending_verification(
     db: Session,
 ) -> tuple[KycVerification, User]:
     """Load a pending KYC record and its owner."""
+
     verification = (
         db.query(KycVerification)
         .filter(KycVerification.id == verification_id)
@@ -47,12 +50,22 @@ def get_pending_verification(
     )
 
     if verification is None:
-        raise HTTPException(status_code=404, detail="KYC record not found.")
+        raise HTTPException(
+            status_code=404,
+            detail="KYC record not found.",
+        )
 
-    user = db.query(User).filter(User.id == verification.user_id).first()
+    user = (
+        db.query(User)
+        .filter(User.id == verification.user_id)
+        .first()
+    )
 
     if user is None:
-        raise HTTPException(status_code=404, detail="KYC user not found.")
+        raise HTTPException(
+            status_code=404,
+            detail="KYC user not found.",
+        )
 
     if user.kyc_status != KycStatus.PENDING_REVIEW.value:
         raise HTTPException(
@@ -75,10 +88,13 @@ def list_pending_kyc(
     admin: User = Depends(require_admin),
 ):
     """List KYC submissions awaiting administrator review."""
+
     records = (
         db.query(KycVerification, User)
         .join(User, User.id == KycVerification.user_id)
-        .filter(User.kyc_status == KycStatus.PENDING_REVIEW.value)
+        .filter(
+            User.kyc_status == KycStatus.PENDING_REVIEW.value
+        )
         .order_by(KycVerification.created_at.asc())
         .all()
     )
@@ -111,7 +127,11 @@ def approve_kyc(
     admin: User = Depends(require_admin),
 ):
     """Approve a KYC submission after checking required verification stages."""
-    verification, user = get_pending_verification(verification_id, db)
+
+    verification, user = get_pending_verification(
+        verification_id,
+        db,
+    )
 
     identity_status = str(verification.identity_status).lower()
     liveness_status = str(verification.liveness_status).lower()
@@ -133,6 +153,7 @@ def approve_kyc(
     verification.review_status = "approved"
     verification.reviewed_by = admin.id
     verification.reviewed_at = now
+
     user.kyc_status = KycStatus.APPROVED.value
 
     db.add(
@@ -147,6 +168,18 @@ def approve_kyc(
                 "identity_status": identity_status,
                 "liveness_status": liveness_status,
             },
+        )
+    )
+
+    db.add(
+        Notification(
+            user_id=user.id,
+            type="kyc_approved",
+            title="Identity verification approved",
+            body=(
+                "Your identity verification has been approved. "
+                "Your account is now verified."
+            ),
         )
     )
 
@@ -171,13 +204,18 @@ def reject_kyc(
     admin: User = Depends(require_admin),
 ):
     """Reject a KYC submission and record the reason."""
-    verification, user = get_pending_verification(verification_id, db)
+
+    verification, user = get_pending_verification(
+        verification_id,
+        db,
+    )
 
     now = datetime.now(timezone.utc)
 
     verification.review_status = "rejected"
     verification.reviewed_by = admin.id
     verification.reviewed_at = now
+
     user.kyc_status = KycStatus.REJECTED.value
 
     db.add(
@@ -191,6 +229,18 @@ def reject_kyc(
                 "user_id": user.id,
                 "reason": payload.reason,
             },
+        )
+    )
+
+    db.add(
+        Notification(
+            user_id=user.id,
+            type="kyc_rejected",
+            title="Identity verification requires attention",
+            body=(
+                f"Your verification was not approved. "
+                f"Reason: {payload.reason}"
+            ),
         )
     )
 

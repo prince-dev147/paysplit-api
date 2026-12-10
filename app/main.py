@@ -1,6 +1,7 @@
 
 from contextlib import asynccontextmanager
 
+from app.routers.admin_kyc import router as admin_kyc_router
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from slowapi import _rate_limit_exceeded_handler
@@ -72,6 +73,7 @@ for router in (
     webhooks.router,
 ):
     app.include_router(router)
+    app.include_router(admin_kyc_router)
 
 
 @app.get("/health", tags=["system"])
