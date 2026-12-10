@@ -1,4 +1,3 @@
-
 """Identity and liveness verification endpoints for PaySplit."""
 
 import base64
@@ -12,6 +11,7 @@ from sqlalchemy.orm import Session
 from app.audit import log_action
 from app.db import get_db
 from app.deps import get_current_user
+from app.limiter import limiter
 from app.models import KycStatus, KycVerification, User
 from app.providers.base import ProviderError, ProviderUncertain
 from app.providers.prembly import (
@@ -136,6 +136,7 @@ def record_verification(
 
 
 @router.post("/verify")
+@limiter.limit("5/minute")
 def verify_identity(
     request: Request,
     body: KycVerificationIn,
@@ -168,11 +169,9 @@ def verify_identity(
             detail="Your verification is awaiting review.",
         )
 
-    if user.kyc_status == KycStatus.IN_PROGRESS.value:
-        raise HTTPException(
-            status_code=409,
-            detail="A verification process is already in progress.",
-        )
+    # IN_PROGRESS is allowed here on purpose: the user may have abandoned
+    # liveness or hit a provider timeout. Re-checking identity is a read-only
+    # lookup, so a fresh attempt is safe and avoids a stuck account.
 
     provider = get_prembly_provider()
 
@@ -192,8 +191,7 @@ def verify_identity(
         ) from exc
 
     except ProviderUncertain as exc:
-        user.kyc_status = KycStatus.IN_PROGRESS.value
-
+        # Status is left unchanged so the user can simply try again.
         record_verification(
             db, request, user, body.identity_type, "unknown"
         )
@@ -202,7 +200,7 @@ def verify_identity(
             status_code=503,
             detail=(
                 "The verification outcome is unknown. "
-                "Please wait for the outcome to be resolved."
+                "Please try again in a few minutes."
             ),
         ) from exc
 
@@ -219,8 +217,6 @@ def verify_identity(
         ) from exc
 
     if not isinstance(result, dict) or result.get("verified") is not True:
-        user.kyc_status = KycStatus.IN_PROGRESS.value
-
         record_verification(
             db, request, user, body.identity_type, "unknown"
         )
@@ -256,6 +252,7 @@ def verify_identity(
 
 
 @router.post("/liveness")
+@limiter.limit("5/minute")
 def verify_liveness(
     request: Request,
     body: KycLivenessIn,
