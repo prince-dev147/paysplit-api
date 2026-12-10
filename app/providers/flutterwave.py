@@ -68,6 +68,8 @@ class FlutterwaveProvider:
                 "lastname": last_name, "narration": f"{first_name} {last_name} PaySplit",
             },
         )
+        if not isinstance(data, dict) or not data.get("account_number") or not data.get("bank_name"):
+            raise ProviderUncertain("Unexpected virtual account response")
         return VirtualAccount(
             account_number=data["account_number"],
             bank_name=data["bank_name"],

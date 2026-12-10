@@ -12,6 +12,8 @@ from app.db import get_db
 from app.deps import get_current_user
 from app.ledger import get_balance, open_account
 from app.models import AccountType, KycStatus, User
+from app.providers import get_provider
+from app.providers.base import PaymentProvider, ProviderError, ProviderUncertain
 from app.routers.auth import UserOut
 
 router = APIRouter(prefix="/profile", tags=["profile"])
@@ -50,6 +52,13 @@ class ProfileIn(BaseModel):
 
 class SalaryDayIn(BaseModel):
     day: int = Field(ge=1, le=31, description="Day of the month salary is usually expected")
+
+
+class SalaryAccountIn(BaseModel):
+    bvn: str = Field(
+        pattern=r"^\d{11}$",
+        description="Needed by the bank partner to issue the account. Used once and never stored.",
+    )
 
 
 class SalaryDayOut(BaseModel):
@@ -130,19 +139,51 @@ def get_salary_account(user: User = Depends(get_current_user), db: Session = Dep
 
 @router.post("/salary-account")
 def provision_salary_account(
-    request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)
+    request: Request,
+    body: SalaryAccountIn,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    provider: PaymentProvider = Depends(get_provider),
 ):
-    """Start salary account provisioning (KYC required). The provider step fills in bank details."""
+    """Get a dedicated salary account (KYC required). Safe to call again: it never issues a second one."""
     require_kyc_approved(user)
     db.execute(
         select(User).where(User.id == user.id).with_for_update().execution_options(populate_existing=True)
     )
+    if user.va_account_number is not None:
+        return salary_account_info(db, user)
+
     if user.salary_account_id is None:
         account = open_account(db, user_id=user.id, account_type=AccountType.SALARY, label="salary")
         user.salary_account_id = account.id
-        log_action(
-            db, action="salary_account.provisioning_started", actor_id=user.id,
-            entity_type="user", entity_id=user.id, request=request,
+        db.flush()
+
+    try:
+        virtual = provider.create_virtual_account(
+            user_id=user.id,
+            email=user.email,
+            first_name=user.first_name,
+            last_name=user.last_name,
+            bvn=body.bvn,  # forwarded once; deliberately never saved or logged
         )
+    except ProviderUncertain:
+        db.commit()  # keep the ledger account; the user can simply try again
+        raise HTTPException(
+            503, "The bank partner did not respond. Please try again in a few minutes."
+        )
+    except ProviderError:
         db.commit()
+        raise HTTPException(
+            502, "The bank partner could not create your account. Please try again later."
+        )
+
+    user.va_account_number = virtual.account_number
+    user.va_bank_name = virtual.bank_name
+    user.va_account_name = virtual.account_name
+    log_action(
+        db, action="salary_account.provisioned", actor_id=user.id,
+        entity_type="user", entity_id=user.id, request=request,
+        meta={"bank_name": virtual.bank_name},  # no account number, no BVN
+    )
+    db.commit()
     return salary_account_info(db, user)
