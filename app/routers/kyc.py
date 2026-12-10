@@ -1,7 +1,6 @@
 
 """Identity verification endpoints for PaySplit."""
 
-import re
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -13,18 +12,21 @@ from app.db import get_db
 from app.deps import get_current_user
 from app.models import KycStatus, User
 from app.providers.base import ProviderError, ProviderUncertain
-from app.providers.prembly import get_prembly_provider
+from app.providers.prembly import (
+    PremblyServiceError,
+    get_prembly_provider,
+)
 
 router = APIRouter(prefix="/kyc", tags=["KYC"])
 
 
 class KycVerificationIn(BaseModel):
     identity_type: Literal["bvn", "nin"]
-    identity_number: str = Field(min_length=11, max_length=11)
-
-    def validate_identity_number(self):
-        if not re.fullmatch(r"\d{11}", self.identity_number):
-            raise ValueError("Identity number must contain exactly 11 digits")
+    identity_number: str = Field(
+        min_length=11,
+        max_length=11,
+        pattern=r"^\d{11}$",
+    )
 
 
 @router.post("/verify")
@@ -37,19 +39,28 @@ def verify_identity(
     """Verify an identity number without storing it."""
 
     if not user.email_verified:
-        raise HTTPException(403, "Verify your email before starting KYC")
+        raise HTTPException(
+            status_code=403,
+            detail="Verify your email before starting KYC.",
+        )
 
     if user.country != "NG":
-        raise HTTPException(400, "This verification service currently supports Nigeria only")
+        raise HTTPException(
+            status_code=400,
+            detail="This verification service currently supports Nigeria only.",
+        )
 
     if user.kyc_status == KycStatus.APPROVED.value:
-        raise HTTPException(409, "Your identity is already verified")
+        raise HTTPException(
+            status_code=409,
+            detail="Your identity is already verified.",
+        )
 
     if user.kyc_status == KycStatus.PENDING_REVIEW.value:
-        raise HTTPException(409, "Your verification is awaiting review")
-
-    if not re.fullmatch(r"\d{11}", body.identity_number):
-        raise HTTPException(422, "Identity number must contain exactly 11 digits")
+        raise HTTPException(
+            status_code=409,
+            detail="Your verification is awaiting review.",
+        )
 
     provider = get_prembly_provider()
 
@@ -59,22 +70,38 @@ def verify_identity(
         else:
             result = provider.verify_nin(body.identity_number)
 
-    except ProviderUncertain:
+    except PremblyServiceError as exc:
         raise HTTPException(
-            503,
-            "The verification service is temporarily unavailable. Please try again later.",
-        )
-    except ProviderError:
+            status_code=503,
+            detail=(
+                "The identity verification service needs attention. "
+                "Please contact support."
+            ),
+        ) from exc
+
+    except ProviderUncertain as exc:
         raise HTTPException(
-            422,
-            "The identity verification could not be completed. Check the details or contact support.",
+            status_code=503,
+            detail=(
+                "The verification outcome is currently unknown. "
+                "Please wait before trying again."
+            ),
+        ) from exc
+
+    except ProviderError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail="The identity could not be verified.",
+        ) from exc
+
+    if not isinstance(result, dict) or result.get("verified") is not True:
+        raise HTTPException(
+            status_code=502,
+            detail="The verification provider returned an invalid result.",
         )
 
-    if result.get("verified") is not True:
-        raise HTTPException(422, "Identity verification was not successful")
-
-    # A successful number lookup is not enough to approve account ownership.
-    # Keep the account pending until the identity details are reviewed.
+    # A successful identity-number lookup does not independently prove
+    # account ownership. Manual review is required before approval.
     user.kyc_status = KycStatus.PENDING_REVIEW.value
 
     log_action(
