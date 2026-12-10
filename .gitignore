@@ -1,11 +1,7 @@
-# Virtual environment
 .venv/
-
-# Python cache
 __pycache__/
 *.pyc
 
-# Secrets and local config
 .env
 
 # Editor and OS files
