@@ -1,14 +1,14 @@
 
 from contextlib import asynccontextmanager
 
-from app.routers.admin_kyc import router as admin_kyc_router
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 
-import app.models  # noqa: F401  (registers tables)
+import app.models  # noqa: F401
 import app.models_auth  # noqa: F401
+
 from app.config import settings
 from app.db import Base, SessionLocal, engine
 from app.ledger import ensure_system_accounts
@@ -18,6 +18,7 @@ from app.routers import (
     beneficiaries,
     dashboard,
     kyc,
+    notifications,
     profile,
     rules,
     splits,
@@ -25,16 +26,19 @@ from app.routers import (
     wallets,
     webhooks,
 )
+from app.routers.admin_kyc import router as admin_kyc_router
 from app.seed import seed_admin
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     Base.metadata.create_all(bind=engine)
+
     with SessionLocal() as db:
         ensure_system_accounts(db)
         seed_admin(db)
         db.commit()
+
     yield
 
 
@@ -49,9 +53,11 @@ app = FastAPI(
 )
 
 app.state.limiter = limiter
-app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+app.add_exception_handler(
+    RateLimitExceeded,
+    _rate_limit_exceeded_handler,
+)
 
-# Bearer-token API (no cookies), so a permissive origin list is safe for web/mobile clients.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -71,11 +77,15 @@ for router in (
     splits.router,
     transactions.router,
     webhooks.router,
+    notifications.router,
+    admin_kyc_router,
 ):
     app.include_router(router)
-    app.include_router(admin_kyc_router)
 
 
 @app.get("/health", tags=["system"])
 def health():
-    return {"status": "ok", "environment": settings.environment}
+    return {
+        "status": "ok",
+        "environment": settings.environment,
+    }
