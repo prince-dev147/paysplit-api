@@ -13,20 +13,29 @@ from app.models import (
     AuditLog,
     KycStatus,
     KycVerification,
-    Notification,
     Role,
     User,
 )
+from app.notification_service import create_notification
 
-router = APIRouter(prefix="/admin/kyc", tags=["Admin KYC"])
+router = APIRouter(
+    prefix="/admin/kyc",
+    tags=["Admin KYC"],
+)
 
 
 class KycRejectionIn(BaseModel):
-    reason: str = Field(min_length=5, max_length=500)
+    reason: str = Field(
+        min_length=5,
+        max_length=500,
+    )
 
 
-def require_admin(admin: User = Depends(get_current_user)) -> User:
+def require_admin(
+    admin: User = Depends(get_current_user),
+) -> User:
     """Allow access only to authenticated administrators."""
+
     if admin.role != Role.ADMIN.value:
         raise HTTPException(
             status_code=403,
@@ -73,10 +82,16 @@ def get_pending_verification(
             detail="This KYC submission is not awaiting review.",
         )
 
-    if verification.review_status not in ("pending", "not_ready"):
+    if verification.review_status not in (
+        "pending",
+        "not_ready",
+    ):
         raise HTTPException(
             status_code=409,
-            detail="This KYC record has already been reviewed or is not reviewable.",
+            detail=(
+                "This KYC record has already been reviewed "
+                "or is not reviewable."
+            ),
         )
 
     return verification, user
@@ -91,7 +106,10 @@ def list_pending_kyc(
 
     records = (
         db.query(KycVerification, User)
-        .join(User, User.id == KycVerification.user_id)
+        .join(
+            User,
+            User.id == KycVerification.user_id,
+        )
         .filter(
             User.kyc_status == KycStatus.PENDING_REVIEW.value
         )
@@ -126,26 +144,40 @@ def approve_kyc(
     db: Session = Depends(get_db),
     admin: User = Depends(require_admin),
 ):
-    """Approve a KYC submission after checking required verification stages."""
+    """Approve a KYC submission after required checks."""
 
     verification, user = get_pending_verification(
         verification_id,
         db,
     )
 
-    identity_status = str(verification.identity_status).lower()
-    liveness_status = str(verification.liveness_status).lower()
+    identity_status = str(
+        verification.identity_status
+    ).lower()
+
+    liveness_status = str(
+        verification.liveness_status
+    ).lower()
 
     if identity_status != "verified":
         raise HTTPException(
             status_code=409,
-            detail="Identity verification has not been completed successfully.",
+            detail=(
+                "Identity verification has not been "
+                "completed successfully."
+            ),
         )
 
-    if liveness_status not in ("passed", "manual_review"):
+    if liveness_status not in (
+        "passed",
+        "manual_review",
+    ):
         raise HTTPException(
             status_code=409,
-            detail="A completed liveness check is required before approval.",
+            detail=(
+                "A completed liveness check is required "
+                "before approval."
+            ),
         )
 
     now = datetime.now(timezone.utc)
@@ -162,7 +194,11 @@ def approve_kyc(
             action="kyc.admin_approved",
             entity_type="kyc_verification",
             entity_id=verification.id,
-            ip=request.client.host if request.client else None,
+            ip=(
+                request.client.host
+                if request.client
+                else None
+            ),
             meta={
                 "user_id": user.id,
                 "identity_status": identity_status,
@@ -171,16 +207,16 @@ def approve_kyc(
         )
     )
 
-    db.add(
-        Notification(
-            user_id=user.id,
-            type="kyc_approved",
-            title="Identity verification approved",
-            body=(
-                "Your identity verification has been approved. "
-                "Your account is now verified."
-            ),
-        )
+    create_notification(
+        db,
+        user=user,
+        event_key=f"kyc-approved:{verification.id}",
+        type_="kyc_approved",
+        title="Identity verification approved",
+        body=(
+            "Your identity verification has been approved. "
+            "Your account is now verified."
+        ),
     )
 
     db.commit()
@@ -224,7 +260,11 @@ def reject_kyc(
             action="kyc.admin_rejected",
             entity_type="kyc_verification",
             entity_id=verification.id,
-            ip=request.client.host if request.client else None,
+            ip=(
+                request.client.host
+                if request.client
+                else None
+            ),
             meta={
                 "user_id": user.id,
                 "reason": payload.reason,
@@ -232,16 +272,16 @@ def reject_kyc(
         )
     )
 
-    db.add(
-        Notification(
-            user_id=user.id,
-            type="kyc_rejected",
-            title="Identity verification requires attention",
-            body=(
-                f"Your verification was not approved. "
-                f"Reason: {payload.reason}"
-            ),
-        )
+    create_notification(
+        db,
+        user=user,
+        event_key=f"kyc-rejected:{verification.id}",
+        type_="kyc_rejected",
+        title="Identity verification requires attention",
+        body=(
+            "Your verification was not approved. "
+            f"Reason: {payload.reason}"
+        ),
     )
 
     db.commit()

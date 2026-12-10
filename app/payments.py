@@ -32,7 +32,6 @@ from app.models import (
     Trigger,
     User,
 )
-from app.models_notifications import EmailOutbox
 from app.notification_service import create_notification
 from app.money import kobo_to_naira_str
 from app.providers.base import PaymentProvider, ProviderUncertain
