@@ -212,7 +212,7 @@ def test_profile_and_salary_day(client, db):
     date.fromisoformat(ok.json()["next_expected_salary_date"])
 
     assert client.get("/profile/salary-account", headers=h).json()["status"] == "unavailable"
-    assert client.post("/profile/salary-account", headers=h).status_code == 403
+    assert client.post("/profile/salary-account", json={"bvn": "12345678901"}, headers=h).status_code == 403
 
 
 def test_run_now_without_funds_or_rules(client, db):
