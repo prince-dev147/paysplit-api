@@ -3,6 +3,7 @@ import os
 # Force safe test settings BEFORE the app is imported (env vars beat .env).
 os.environ["JWT_SECRET"] = "test-secret-not-for-production-use-1234567890"
 os.environ["ENVIRONMENT"] = "test"
+os.environ["DATABASE_URL"] = "sqlite://"
 os.environ["RATE_LIMIT_ENABLED"] = "false"
 os.environ["RESEND_API_KEY"] = ""
 os.environ["ADMIN_EMAIL"] = ""
