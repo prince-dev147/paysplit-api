@@ -1,5 +1,9 @@
 
-"""Prembly identity and liveness verification provider."""
+"""Prembly identity and passive liveness verification provider."""
+
+import base64
+import binascii
+import re
 
 import httpx
 
@@ -12,7 +16,7 @@ class PremblyServiceError(ProviderError):
 
 
 class PremblyProvider:
-    """Handles identity and passive liveness checks through Prembly."""
+    """Handles identity and passive liveness verification through Prembly."""
 
     def __init__(self):
         self.base_url = settings.prembly_base_url.rstrip("/")
@@ -25,7 +29,7 @@ class PremblyProvider:
             "Accept": "application/json",
         }
 
-    def _post(self, endpoint: str, payload: dict):
+    def _post(self, endpoint: str, payload: dict) -> dict:
         """Send a request to Prembly with consistent error handling."""
 
         if not self.secret_key:
@@ -79,8 +83,7 @@ class PremblyProvider:
 
         if (
             not isinstance(identity_number, str)
-            or len(identity_number) != 11
-            or not identity_number.isdigit()
+            or not re.fullmatch(r"\d{11}", identity_number)
         ):
             raise ProviderError(
                 "The identity number must contain exactly 11 digits."
@@ -91,7 +94,6 @@ class PremblyProvider:
             {"number": identity_number},
         )
 
-        # Support the documented response_code format.
         response_code = str(result.get("response_code", ""))
 
         if response_code in ("02", "99"):
@@ -104,7 +106,6 @@ class PremblyProvider:
                 "The identity could not be verified."
             )
 
-        # Also handle responses that provide status and data.
         if result.get("status") is False:
             raise ProviderError(
                 "The identity could not be verified."
@@ -167,24 +168,63 @@ class PremblyProvider:
 
         image = image.strip()
 
-        is_data_uri = image.startswith(
-            (
-                "data:image/jpeg;base64,",
-                "data:image/png;base64,",
-            )
+        match = re.fullmatch(
+            r"data:image/(jpeg|png);base64,([A-Za-z0-9+/]+={0,2})",
+            image,
         )
 
-        is_https_url = image.startswith("https://")
-
-        if not (is_data_uri or is_https_url):
+        if not match:
             raise ProviderError(
-                "Image must be a JPEG/PNG data URI or HTTPS image URL."
+                "A JPEG or PNG Base64 data URI is required."
+            )
+
+        try:
+            image_bytes = base64.b64decode(
+                match.group(2),
+                validate=True,
+            )
+        except (binascii.Error, ValueError) as exc:
+            raise ProviderError(
+                "The image contains invalid Base64 data."
+            ) from exc
+
+        if not image_bytes or len(image_bytes) > 1_000_000:
+            raise ProviderError(
+                "The image must not exceed 1 MB."
+            )
+
+        is_jpeg = image_bytes.startswith(b"\xff\xd8\xff")
+        is_png = image_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+
+        if not (is_jpeg or is_png):
+            raise ProviderError(
+                "The submitted data is not a valid JPEG or PNG image."
             )
 
         result = self._post(
             "/api/v1/verification/api/liveliness_check/",
             {"image": image},
         )
+
+        if result.get("status") is not True:
+            raise ProviderError(
+                "Prembly could not verify the submitted image."
+            )
+
+        if str(result.get("response_code", "")) != "00":
+            raise ProviderError(
+                "Prembly liveness verification was unsuccessful."
+            )
+
+        verification = result.get("verification")
+
+        if (
+            not isinstance(verification, dict)
+            or str(verification.get("status", "")).upper() != "VERIFIED"
+        ):
+            raise ProviderError(
+                "Prembly did not confirm the liveness check."
+            )
 
         data = result.get("data")
 
@@ -199,7 +239,7 @@ class PremblyProvider:
             confidence = float(confidence)
         except (TypeError, ValueError) as exc:
             raise ProviderUncertain(
-                "Prembly returned an invalid liveness confidence score."
+                "Prembly returned an invalid confidence score."
             ) from exc
 
         if not 0 <= confidence <= 100:
@@ -207,13 +247,7 @@ class PremblyProvider:
                 "Prembly returned an out-of-range confidence score."
             )
 
-        verification = result.get("verification") or {}
-
-        reference = (
-            verification.get("reference")
-            if isinstance(verification, dict)
-            else None
-        )
+        reference = verification.get("reference")
 
         return {
             "provider": "prembly",
