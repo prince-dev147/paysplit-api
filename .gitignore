@@ -13,6 +13,7 @@ Thumbs.db
 .pytest_cache/
 .coverage
 
-# Local databases
+# Local databases and backups
 *.db
 *.sqlite3
+*.backup
