@@ -1,7 +1,7 @@
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel
 from sqlalchemy import case, func, or_, select
 from sqlalchemy.orm import Session
@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from app.api_utils import get_owned, start_of_day_utc
 from app.db import get_db
 from app.deps import get_current_user
+from app.documents import receipt_pdf, statement_csv, statement_pdf, summarize, safe_filename
 from app.models import (
     Beneficiary, LedgerEntry, LedgerTransaction, SplitExecutionItem, Transfer, User, Wallet,
 )
@@ -28,7 +29,8 @@ FLOW = {
 }
 TxType = Literal["salary_received", "wallet_allocation", "beneficiary_transfer", "wallet_to_salary"]
 TxStatus = Literal["success", "pending", "failed", "retrying"]
-MAX_SCAN = 2000  # per source; documented trade-off to keep the merge simple
+MAX_SCAN = 2001  # one extra row lets exports detect when their 2,000-row cap is exceeded
+MAX_EXPORT = 2000
 
 
 class TransactionOut(BaseModel):
@@ -201,8 +203,7 @@ def list_transactions(
     return {"items": items, "total": total, "limit": limit, "offset": offset}
 
 
-@router.get("/{reference}", response_model=TransactionOut)
-def get_transaction(reference: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def _transaction_for_user(db: Session, user: User, reference: str) -> dict:
     rows = db.execute(
         _ledger_stmt(user.id, list(KIND_TO_TYPE)).where(LedgerTransaction.reference == reference)
     ).all()
@@ -212,3 +213,81 @@ def get_transaction(reference: str, user: User = Depends(get_current_user), db: 
     if row is None:
         raise HTTPException(404, "Not found")
     return _transfer_dict(*row)
+
+
+def _statement_items(db: Session, user: User, date_from: date, date_to: date) -> list[dict]:
+    if date_to < date_from:
+        raise HTTPException(422, "date_to must be on or after date_from")
+    if (date_to - date_from).days > 365:
+        raise HTTPException(422, "Statement period cannot exceed 366 calendar days")
+    items, total = query_transactions(
+        db, user, date_from=date_from, date_to=date_to, limit=MAX_EXPORT + 1, offset=0,
+    )
+    if total > MAX_EXPORT:
+        raise HTTPException(413, "Statement contains more than 2,000 transactions; narrow the date range")
+    return items
+
+
+def _document_response(content: bytes, *, media_type: str, filename: str) -> Response:
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@router.get("/statement.csv", response_class=Response)
+def download_statement_csv(
+    date_from: date = Query(...),
+    date_to: date = Query(...),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    items = _statement_items(db, user, date_from, date_to)
+    filename = f"paysplit-statement-{date_from.isoformat()}-to-{date_to.isoformat()}.csv"
+    return _document_response(statement_csv(items), media_type="text/csv; charset=utf-8", filename=filename)
+
+
+@router.get("/statement.pdf", response_class=Response)
+def download_statement_pdf(
+    date_from: date = Query(...),
+    date_to: date = Query(...),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    items = _statement_items(db, user, date_from, date_to)
+    content = statement_pdf(
+        holder=f"{user.first_name} {user.last_name}",
+        period_from=date_from,
+        period_to=date_to,
+        summary=summarize(items),
+        items=items,
+        generated_at=datetime.now(timezone.utc),
+    )
+    filename = f"paysplit-statement-{date_from.isoformat()}-to-{date_to.isoformat()}.pdf"
+    return _document_response(content, media_type="application/pdf", filename=filename)
+
+
+@router.get("/{reference}/receipt.pdf", response_class=Response)
+def download_transaction_receipt(
+    reference: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    item = _transaction_for_user(db, user, reference)
+    content = receipt_pdf(
+        holder=f"{user.first_name} {user.last_name}",
+        item=item,
+        generated_at=datetime.now(timezone.utc),
+    )
+    filename = f"paysplit-receipt-{safe_filename(reference)}.pdf"
+    return _document_response(content, media_type="application/pdf", filename=filename)
+
+
+@router.get("/{reference}", response_model=TransactionOut)
+def get_transaction(reference: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return _transaction_for_user(db, user, reference)
