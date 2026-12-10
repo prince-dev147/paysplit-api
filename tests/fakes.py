@@ -1,4 +1,4 @@
-from app.providers.base import ProviderUncertain, TransferResult
+from app.providers.base import ProviderError, ProviderUncertain, TransferResult, VirtualAccount
 from app.providers.flutterwave import FlutterwaveProvider
 
 
@@ -14,6 +14,9 @@ class FakeProvider(FlutterwaveProvider):
         self.lookup_results: dict[str, TransferResult | None] = {}
         self.lookup_uncertain = False
         self.lookups: list[tuple] = []
+        # Virtual account creation
+        self.va_error: str | None = None  # "uncertain" | "refused"
+        self.va_calls: list[dict] = []
 
     def transfer(self, **kwargs):
         self.calls.append(kwargs)
@@ -28,3 +31,11 @@ class FakeProvider(FlutterwaveProvider):
         if self.lookup_uncertain:
             raise ProviderUncertain("timeout")
         return self.lookup_results.get(reference)
+
+    def create_virtual_account(self, **kwargs):
+        self.va_calls.append(kwargs)
+        if self.va_error == "uncertain":
+            raise ProviderUncertain("timeout")
+        if self.va_error == "refused":
+            raise ProviderError("Provider refused")
+        return VirtualAccount("0067100155", "Mock Bank", "Ada Obi", "MockFLWRef-1")
