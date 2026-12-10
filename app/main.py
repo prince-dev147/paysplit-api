@@ -1,4 +1,3 @@
-
 from contextlib import asynccontextmanager
 
 import app.models_notifications
@@ -27,6 +26,7 @@ from app.routers import (
     wallets,
     webhooks,
 )
+from app.routers.admin import router as admin_router
 from app.routers.admin_kyc import router as admin_kyc_router
 from app.seed import seed_admin
 
@@ -45,7 +45,7 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(
     title=settings.app_name,
-    version="0.3.0",
+    version="0.4.0",
     description=(
         "PaySplit: automatically split salary into wallets and beneficiaries. "
         "All amounts are integer kobo; percentages are basis points (10% = 1000)."
@@ -80,6 +80,7 @@ for router in (
     webhooks.router,
     notifications.router,
     admin_kyc_router,
+    admin_router,
 ):
     app.include_router(router)
 
