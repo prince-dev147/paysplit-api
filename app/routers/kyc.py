@@ -1,7 +1,9 @@
 
-"""Identity verification endpoints for PaySplit."""
+"""Identity and liveness verification endpoints for PaySplit."""
 
-from typing import Literal
+import base64
+import binascii
+import re
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -19,14 +21,76 @@ from app.providers.prembly import (
 
 router = APIRouter(prefix="/kyc", tags=["KYC"])
 
+# Provisional thresholds based on Prembly's guidance.
+# Calibrate these against real capture conditions before production.
+LIVENESS_PASS_THRESHOLD = 90.0
+LIVENESS_REVIEW_THRESHOLD = 70.0
+
+MAX_IMAGE_BYTES = 1_000_000
+
 
 class KycVerificationIn(BaseModel):
-    identity_type: Literal["bvn", "nin"]
+    identity_type: str = Field(pattern=r"^(bvn|nin)$")
     identity_number: str = Field(
         min_length=11,
         max_length=11,
         pattern=r"^\d{11}$",
     )
+
+
+class KycLivenessIn(BaseModel):
+    verification_id: str = Field(
+        min_length=32,
+        max_length=32,
+        pattern=r"^[0-9a-fA-F]{32}$",
+    )
+    image: str = Field(
+        min_length=50,
+        max_length=1_400_000,
+    )
+
+
+def validate_image(image: str) -> None:
+    """Validate a JPEG or PNG Base64 data URI."""
+
+    match = re.fullmatch(
+        r"data:image/(jpeg|png);base64,([A-Za-z0-9+/]+={0,2})",
+        image,
+    )
+
+    if not match:
+        raise HTTPException(
+            status_code=422,
+            detail="A valid JPEG or PNG Base64 data URI is required.",
+        )
+
+    try:
+        image_bytes = base64.b64decode(
+            match.group(2),
+            validate=True,
+        )
+    except (binascii.Error, ValueError) as exc:
+        raise HTTPException(
+            status_code=422,
+            detail="The image contains invalid Base64 data.",
+        ) from exc
+
+    if not image_bytes or len(image_bytes) > MAX_IMAGE_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="The image must not exceed 1 MB.",
+        )
+
+    is_jpeg = image_bytes.startswith(b"\xff\xd8\xff")
+    is_png = image_bytes.startswith(
+        b"\x89PNG\r\n\x1a\n"
+    )
+
+    if not (is_jpeg or is_png):
+        raise HTTPException(
+            status_code=422,
+            detail="The submitted data is not a valid JPEG or PNG image.",
+        )
 
 
 def record_verification(
@@ -37,7 +101,7 @@ def record_verification(
     identity_status: str,
     provider_reference: str | None = None,
 ):
-    """Save a KYC attempt without storing the identity number."""
+    """Create a verification attempt without storing identity numbers."""
 
     verification = KycVerification(
         user_id=user.id,
@@ -78,7 +142,7 @@ def verify_identity(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Verify an identity number without storing it."""
+    """Verify a Nigerian identity number without storing it."""
 
     if not user.email_verified:
         raise HTTPException(
@@ -107,10 +171,7 @@ def verify_identity(
     if user.kyc_status == KycStatus.IN_PROGRESS.value:
         raise HTTPException(
             status_code=409,
-            detail=(
-                "A verification process is already in progress. "
-                "Complete the outstanding verification step first."
-            ),
+            detail="A verification process is already in progress.",
         )
 
     provider = get_prembly_provider()
@@ -123,37 +184,25 @@ def verify_identity(
 
     except PremblyServiceError as exc:
         record_verification(
-            db,
-            request,
-            user,
-            body.identity_type,
-            "error",
+            db, request, user, body.identity_type, "error"
         )
-
         raise HTTPException(
             status_code=503,
-            detail=(
-                "The identity verification service needs attention. "
-                "Please contact support."
-            ),
+            detail="The identity verification service needs attention.",
         ) from exc
 
     except ProviderUncertain as exc:
         user.kyc_status = KycStatus.IN_PROGRESS.value
 
         record_verification(
-            db,
-            request,
-            user,
-            body.identity_type,
-            "unknown",
+            db, request, user, body.identity_type, "unknown"
         )
 
         raise HTTPException(
             status_code=503,
             detail=(
-                "The verification outcome is currently unknown. "
-                "Please wait before trying again."
+                "The verification outcome is unknown. "
+                "Please wait for the outcome to be resolved."
             ),
         ) from exc
 
@@ -161,11 +210,7 @@ def verify_identity(
         user.kyc_status = KycStatus.ACTION_REQUIRED.value
 
         record_verification(
-            db,
-            request,
-            user,
-            body.identity_type,
-            "failed",
+            db, request, user, body.identity_type, "failed"
         )
 
         raise HTTPException(
@@ -177,11 +222,7 @@ def verify_identity(
         user.kyc_status = KycStatus.IN_PROGRESS.value
 
         record_verification(
-            db,
-            request,
-            user,
-            body.identity_type,
-            "unknown",
+            db, request, user, body.identity_type, "unknown"
         )
 
         raise HTTPException(
@@ -194,8 +235,6 @@ def verify_identity(
     if reference is not None:
         reference = str(reference)[:128]
 
-    # Identity verification is not the same as liveness verification.
-    # The account must not be approved at this stage.
     user.kyc_status = KycStatus.IN_PROGRESS.value
 
     verification = record_verification(
@@ -208,13 +247,199 @@ def verify_identity(
     )
 
     return {
-        "message": (
-            "Identity verification successful. "
-            "Complete the remaining verification steps."
-        ),
+        "message": "Identity verification successful. Continue with liveness verification.",
         "kyc_status": user.kyc_status,
+        "verification_id": verification.id,
         "identity_status": verification.identity_status,
         "liveness_status": verification.liveness_status,
+    }
+
+
+@router.post("/liveness")
+def verify_liveness(
+    request: Request,
+    body: KycLivenessIn,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Perform passive liveness verification for an identity attempt."""
+
+    if not user.email_verified:
+        raise HTTPException(
+            status_code=403,
+            detail="Verify your email before continuing KYC.",
+        )
+
+    if user.kyc_status != KycStatus.IN_PROGRESS.value:
+        raise HTTPException(
+            status_code=409,
+            detail="Your account is not awaiting liveness verification.",
+        )
+
+    verification = (
+        db.query(KycVerification)
+        .filter(
+            KycVerification.id == body.verification_id,
+            KycVerification.user_id == user.id,
+        )
+        .first()
+    )
+
+    if verification is None:
+        raise HTTPException(
+            status_code=404,
+            detail="KYC verification record not found.",
+        )
+
+    if verification.identity_status != "verified":
+        raise HTTPException(
+            status_code=409,
+            detail="Identity verification must succeed first.",
+        )
+
+    if verification.liveness_status != "not_started":
+        raise HTTPException(
+            status_code=409,
+            detail="Liveness verification has already been attempted.",
+        )
+
+    validate_image(body.image)
+
+    provider = get_prembly_provider()
+
+    try:
+        result = provider.verify_liveness(body.image)
+
+    except ProviderUncertain as exc:
+        verification.liveness_status = "unknown"
+        verification.review_status = "pending"
+        user.kyc_status = KycStatus.PENDING_REVIEW.value
+
+        log_action(
+            db,
+            action="kyc.liveness_outcome_unknown",
+            actor_id=user.id,
+            entity_type="user",
+            entity_id=user.id,
+            request=request,
+            meta={
+                "verification_id": verification.id,
+                "provider": "prembly",
+            },
+        )
+
+        db.commit()
+
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "The liveness outcome is unknown. "
+                "The verification has been held for review."
+            ),
+        ) from exc
+
+    except PremblyServiceError as exc:
+        verification.liveness_status = "error"
+        user.kyc_status = KycStatus.ACTION_REQUIRED.value
+        db.commit()
+
+        raise HTTPException(
+            status_code=503,
+            detail="The liveness service needs attention.",
+        ) from exc
+
+    except ProviderError as exc:
+        verification.liveness_status = "failed"
+        verification.review_status = "not_ready"
+        user.kyc_status = KycStatus.ACTION_REQUIRED.value
+
+        log_action(
+            db,
+            action="kyc.liveness_failed",
+            actor_id=user.id,
+            entity_type="user",
+            entity_id=user.id,
+            request=request,
+            meta={
+                "verification_id": verification.id,
+                "provider": "prembly",
+            },
+        )
+
+        db.commit()
+
+        raise HTTPException(
+            status_code=422,
+            detail="Liveness verification was unsuccessful.",
+        ) from exc
+
+    if not isinstance(result, dict):
+        raise HTTPException(
+            status_code=502,
+            detail="The liveness provider returned an invalid result.",
+        )
+
+    confidence = result.get("confidence")
+
+    if (
+        isinstance(confidence, bool)
+        or not isinstance(confidence, (int, float))
+        or not 0 <= confidence <= 100
+    ):
+        raise HTTPException(
+            status_code=502,
+            detail="The provider returned an invalid confidence score.",
+        )
+
+    reference = result.get("reference")
+
+    if reference is not None:
+        reference = str(reference)[:128]
+
+    if confidence >= LIVENESS_PASS_THRESHOLD:
+        liveness_status = "passed"
+        decision = "ready_for_review"
+    elif confidence >= LIVENESS_REVIEW_THRESHOLD:
+        liveness_status = "manual_review"
+        decision = "manual_review"
+    else:
+        liveness_status = "failed"
+        decision = "action_required"
+
+    verification.liveness_status = liveness_status
+    verification.liveness_provider_reference = reference
+
+    if decision in ("ready_for_review", "manual_review"):
+        verification.review_status = "pending"
+        user.kyc_status = KycStatus.PENDING_REVIEW.value
+    else:
+        verification.review_status = "not_ready"
+        user.kyc_status = KycStatus.ACTION_REQUIRED.value
+
+    log_action(
+        db,
+        action="kyc.liveness_completed",
+        actor_id=user.id,
+        entity_type="user",
+        entity_id=user.id,
+        request=request,
+        meta={
+            "verification_id": verification.id,
+            "provider": "prembly",
+            "provider_reference": reference,
+            "confidence_in_percentage": float(confidence),
+            "liveness_status": liveness_status,
+            "decision": decision,
+        },
+    )
+
+    db.commit()
+
+    return {
+        "message": "Liveness verification processed.",
+        "kyc_status": user.kyc_status,
+        "liveness_status": verification.liveness_status,
+        "confidence_in_percentage": float(confidence),
         "verification_id": verification.id,
-        "provider_reference": verification.identity_provider_reference,
+        "review_status": verification.review_status,
     }
