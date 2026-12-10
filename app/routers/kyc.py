@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from app.audit import log_action
 from app.db import get_db
 from app.deps import get_current_user
-from app.models import KycStatus, User
+from app.models import KycStatus, KycVerification, User
 from app.providers.base import ProviderError, ProviderUncertain
 from app.providers.prembly import (
     PremblyServiceError,
@@ -27,6 +27,48 @@ class KycVerificationIn(BaseModel):
         max_length=11,
         pattern=r"^\d{11}$",
     )
+
+
+def record_verification(
+    db: Session,
+    request: Request,
+    user: User,
+    identity_type: str,
+    identity_status: str,
+    provider_reference: str | None = None,
+):
+    """Save a KYC attempt without storing the identity number."""
+
+    verification = KycVerification(
+        user_id=user.id,
+        identity_type=identity_type,
+        identity_status=identity_status,
+        liveness_status="not_started",
+        identity_provider_reference=provider_reference,
+        review_status="not_ready",
+    )
+
+    db.add(verification)
+
+    log_action(
+        db,
+        action="kyc.identity_verification",
+        actor_id=user.id,
+        entity_type="user",
+        entity_id=user.id,
+        request=request,
+        meta={
+            "identity_type": identity_type,
+            "identity_status": identity_status,
+            "provider": "prembly",
+            "provider_reference": provider_reference,
+        },
+    )
+
+    db.commit()
+    db.refresh(verification)
+
+    return verification
 
 
 @router.post("/verify")
@@ -62,6 +104,15 @@ def verify_identity(
             detail="Your verification is awaiting review.",
         )
 
+    if user.kyc_status == KycStatus.IN_PROGRESS.value:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "A verification process is already in progress. "
+                "Complete the outstanding verification step first."
+            ),
+        )
+
     provider = get_prembly_provider()
 
     try:
@@ -71,6 +122,14 @@ def verify_identity(
             result = provider.verify_nin(body.identity_number)
 
     except PremblyServiceError as exc:
+        record_verification(
+            db,
+            request,
+            user,
+            body.identity_type,
+            "error",
+        )
+
         raise HTTPException(
             status_code=503,
             detail=(
@@ -80,6 +139,16 @@ def verify_identity(
         ) from exc
 
     except ProviderUncertain as exc:
+        user.kyc_status = KycStatus.IN_PROGRESS.value
+
+        record_verification(
+            db,
+            request,
+            user,
+            body.identity_type,
+            "unknown",
+        )
+
         raise HTTPException(
             status_code=503,
             detail=(
@@ -89,39 +158,63 @@ def verify_identity(
         ) from exc
 
     except ProviderError as exc:
+        user.kyc_status = KycStatus.ACTION_REQUIRED.value
+
+        record_verification(
+            db,
+            request,
+            user,
+            body.identity_type,
+            "failed",
+        )
+
         raise HTTPException(
             status_code=422,
             detail="The identity could not be verified.",
         ) from exc
 
     if not isinstance(result, dict) or result.get("verified") is not True:
+        user.kyc_status = KycStatus.IN_PROGRESS.value
+
+        record_verification(
+            db,
+            request,
+            user,
+            body.identity_type,
+            "unknown",
+        )
+
         raise HTTPException(
             status_code=502,
             detail="The verification provider returned an invalid result.",
         )
 
-    # A successful identity-number lookup does not independently prove
-    # account ownership. Manual review is required before approval.
-    user.kyc_status = KycStatus.PENDING_REVIEW.value
+    reference = result.get("reference")
 
-    log_action(
+    if reference is not None:
+        reference = str(reference)[:128]
+
+    # Identity verification is not the same as liveness verification.
+    # The account must not be approved at this stage.
+    user.kyc_status = KycStatus.IN_PROGRESS.value
+
+    verification = record_verification(
         db,
-        action="kyc.verification_submitted",
-        actor_id=user.id,
-        entity_type="user",
-        entity_id=user.id,
-        request=request,
-        meta={
-            "identity_type": body.identity_type,
-            "provider": "prembly",
-            "provider_reference": result.get("reference"),
-        },
+        request,
+        user,
+        body.identity_type,
+        "verified",
+        reference,
     )
 
-    db.commit()
-
     return {
-        "message": "Identity check successful. Your details are awaiting review.",
+        "message": (
+            "Identity verification successful. "
+            "Complete the remaining verification steps."
+        ),
         "kyc_status": user.kyc_status,
-        "provider_reference": result.get("reference"),
+        "identity_status": verification.identity_status,
+        "liveness_status": verification.liveness_status,
+        "verification_id": verification.id,
+        "provider_reference": verification.identity_provider_reference,
     }
