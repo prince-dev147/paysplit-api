@@ -21,7 +21,11 @@ class Settings(BaseSettings):
     admin_email: str = ""
     admin_password: str = ""
 
-    paystack_secret_key: str = ""
+    flutterwave_base_url: str = "https://api.flutterwave.com/v3"
+    flutterwave_secret_key: str = ""
+    flutterwave_webhook_hash: str = ""
+    payout_mode: str = "live"  # live | simulated (demo only, clearly labelled)
+
     dojah_app_id: str = ""
     dojah_secret_key: str = ""
     resend_api_key: str = ""
