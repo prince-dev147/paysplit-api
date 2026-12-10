@@ -16,6 +16,9 @@ from app.models import (
     Beneficiary, KycStatus, SplitExecution, SplitExecutionItem, Transfer, User, Wallet,
 )
 from app.money import percent_of
+from app.payments import dispatch_execution
+from app.providers import get_provider
+from app.providers.base import PaymentProvider
 
 router = APIRouter(prefix="/splits", tags=["splits"])
 
@@ -137,7 +140,10 @@ def preview(user: User = Depends(get_current_user), db: Session = Depends(get_db
 @router.post("/run-now", response_model=ExecutionDetailOut, status_code=201)
 @limiter.limit("10/minute")
 def run_now_endpoint(
-    request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    provider: PaymentProvider = Depends(get_provider),
 ):
     """Split the oldest confirmed salary payment that has not been split yet."""
     require_kyc_approved(user)
@@ -157,6 +163,7 @@ def run_now_endpoint(
         entity_id=execution.id, request=request, meta={"status": execution.status},
     )
     db.commit()
+    dispatch_execution(db, provider, execution)
     return _detail(db, execution)
 
 
