@@ -7,6 +7,9 @@ os.environ["RATE_LIMIT_ENABLED"] = "false"
 os.environ["RESEND_API_KEY"] = ""
 os.environ["ADMIN_EMAIL"] = ""
 os.environ["ADMIN_PASSWORD"] = ""
+os.environ["FLUTTERWAVE_SECRET_KEY"] = ""
+os.environ["FLUTTERWAVE_WEBHOOK_HASH"] = "test-hash"
+os.environ["PAYOUT_MODE"] = "live"
 
 import pytest
 from fastapi.testclient import TestClient
@@ -19,6 +22,8 @@ import app.models_auth  # noqa: F401,E402
 from app import email_service  # noqa: E402
 from app.db import Base, get_db  # noqa: E402
 from app.main import app as fastapi_app  # noqa: E402
+from app.providers import get_provider  # noqa: E402
+from tests.fakes import FakeProvider  # noqa: E402
 
 
 @pytest.fixture()
@@ -43,6 +48,7 @@ def client(db):
         yield db
 
     fastapi_app.dependency_overrides[get_db] = override_get_db
+    fastapi_app.dependency_overrides[get_provider] = lambda: FakeProvider()  # never hit the network
     email_service.outbox.clear()
     yield TestClient(fastapi_app)  # no `with`: lifespan (real DB) is not started
     fastapi_app.dependency_overrides.clear()
