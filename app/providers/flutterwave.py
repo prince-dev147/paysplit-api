@@ -99,6 +99,36 @@ class FlutterwaveProvider:
         )
         return TransferResult(status=status, provider_reference=str(data.get("id", "")) or None)
 
+    def get_transfer_status(
+        self, *, reference: str, provider_id: str | None = None
+    ) -> TransferResult | None:
+        """Look a transfer up by Flutterwave id when we have it, otherwise by our reference."""
+        if provider_id and str(provider_id).isdigit():
+            record = self._call("GET", f"/transfers/{provider_id}")
+            if not isinstance(record, dict):
+                raise ProviderUncertain("Unreadable transfer record")
+            if record.get("reference") and record["reference"] != reference:
+                raise ProviderError("Provider record does not match this transfer")
+        else:
+            records = self._call("GET", "/transfers", params={"reference": reference})
+            matches = [
+                r for r in (records or [])
+                if isinstance(r, dict) and r.get("reference") == reference
+            ]
+            if not matches:
+                return None
+            record = matches[0]
+
+        status = {"SUCCESSFUL": "success", "FAILED": "failed"}.get(
+            str(record.get("status", "")).upper(), "pending"
+        )
+        error = record.get("complete_message") if status == "failed" else None
+        return TransferResult(
+            status=status,
+            provider_reference=str(record.get("id", "")) or None,
+            error=error,
+        )
+
     def verify_webhook(self, headers: Mapping[str, str], body: bytes) -> bool:
         expected = settings.flutterwave_webhook_hash
         received = headers.get("verif-hash", "")

@@ -51,6 +51,16 @@ class PaymentProvider(Protocol):
         amount_kobo: int, narration: str,
     ) -> TransferResult: ...
 
+    def get_transfer_status(
+        self, *, reference: str, provider_id: str | None = None
+    ) -> TransferResult | None:
+        """Ask the provider what happened to a transfer.
+
+        Returns None when the provider has no record of the reference. Raises
+        ProviderUncertain when the lookup itself could not be completed.
+        """
+        ...
+
     def verify_webhook(self, headers: Mapping[str, str], body: bytes) -> bool: ...
 
     def parse_event(self, payload: dict) -> NormalizedEvent: ...

@@ -34,6 +34,11 @@ class Settings(BaseSettings):
 
     resend_api_key: str = ""
 
+    # Background jobs (email outbox + provider reconciliation)
+    scheduler_enabled: bool = True
+    email_worker_interval_seconds: int = 60
+    reconcile_interval_seconds: int = 120
+
 
 settings = Settings()
 

@@ -11,6 +11,7 @@ os.environ["ADMIN_PASSWORD"] = ""
 os.environ["FLUTTERWAVE_SECRET_KEY"] = ""
 os.environ["FLUTTERWAVE_WEBHOOK_HASH"] = "test-hash"
 os.environ["PAYOUT_MODE"] = "live"
+os.environ["SCHEDULER_ENABLED"] = "false"
 
 import pytest
 from fastapi.testclient import TestClient

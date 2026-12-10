@@ -28,6 +28,8 @@ from app.routers import (
 )
 from app.routers.admin import router as admin_router
 from app.routers.admin_kyc import router as admin_kyc_router
+from app.routers.admin_reconciliation import router as admin_reconciliation_router
+from app.scheduler import start_scheduler
 from app.seed import seed_admin
 
 
@@ -40,7 +42,12 @@ async def lifespan(_: FastAPI):
         seed_admin(db)
         db.commit()
 
+    scheduler = start_scheduler()
+
     yield
+
+    if scheduler is not None:
+        scheduler.shutdown(wait=False)
 
 
 app = FastAPI(
@@ -80,6 +87,7 @@ for router in (
     webhooks.router,
     notifications.router,
     admin_kyc_router,
+    admin_reconciliation_router,
     admin_router,
 ):
     app.include_router(router)
