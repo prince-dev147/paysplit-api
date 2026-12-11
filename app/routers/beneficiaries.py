@@ -11,6 +11,8 @@ from app.audit import log_action
 from app.db import get_db
 from app.deps import get_current_user
 from app.models import Beneficiary, RuleStatus, SplitRule, Transfer, TransferStatus, User
+from app.providers import get_provider
+from app.providers.base import PaymentProvider, ProviderError, ProviderUncertain
 
 router = APIRouter(prefix="/beneficiaries", tags=["beneficiaries"])
 
@@ -21,10 +23,27 @@ BankCode = Annotated[str, StringConstraints(pattern=r"^\d{2,6}$")]
 BankName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
 
 
+class AccountLookupIn(BaseModel):
+    bank_code: BankCode
+    account_number: AccountNumber
+
+
+class AccountLookupOut(BaseModel):
+    bank_code: str
+    bank_name: str
+    account_number_masked: str
+    account_name: str
+
+
+class BankOut(BaseModel):
+    code: str
+    name: str
+
+
 class BeneficiaryCreate(BaseModel):
     name: Name
     category: Category
-    bank_name: BankName
+    bank_name: BankName | None = None  # accepted for compatibility; provider value is authoritative
     bank_code: BankCode
     account_number: AccountNumber
     account_name: str | None = Field(default=None, max_length=200)
@@ -89,17 +108,80 @@ def _duplicate(db: Session, user_id: str, bank_code: str, number: str, exclude_i
     return db.scalar(stmt) is not None
 
 
+def _resolve_beneficiary_details(
+    provider: PaymentProvider, bank_code: str, account_number: str
+) -> tuple[str, str]:
+    """Return provider-verified bank and account names; never trust client-supplied names."""
+    try:
+        banks = provider.list_banks()
+        bank = next((item for item in banks if str(item.get("code")) == bank_code), None)
+        if bank is None:
+            raise HTTPException(422, "Select a valid bank")
+        account_name = provider.resolve_account(bank_code, account_number)
+        if not isinstance(account_name, str) or not account_name.strip():
+            raise HTTPException(422, "The bank could not verify this account")
+        return str(bank["name"]), account_name.strip()
+    except ProviderUncertain:
+        raise HTTPException(503, "The bank partner is temporarily unavailable. Please try again.")
+    except ProviderError:
+        raise HTTPException(422, "The bank could not verify these account details")
+
+
+@router.get("/banks", response_model=list[BankOut])
+def list_banks(
+    user: User = Depends(get_current_user),
+    provider: PaymentProvider = Depends(get_provider),
+):
+    """Return the provider's supported Nigerian banks for beneficiary setup."""
+    try:
+        banks = provider.list_banks()
+    except ProviderUncertain:
+        raise HTTPException(503, "The bank list is temporarily unavailable. Please try again.")
+    except ProviderError:
+        raise HTTPException(502, "Could not retrieve the bank list")
+    return [
+        {"code": str(bank["code"]), "name": str(bank["name"])}
+        for bank in banks
+        if isinstance(bank, dict) and bank.get("code") and bank.get("name")
+    ]
+
+
+@router.post("/resolve-account", response_model=AccountLookupOut)
+def resolve_beneficiary_account(
+    body: AccountLookupIn,
+    user: User = Depends(get_current_user),
+    provider: PaymentProvider = Depends(get_provider),
+):
+    """Verify an account number and return its bank-confirmed account name."""
+    bank_name, account_name = _resolve_beneficiary_details(
+        provider, body.bank_code, body.account_number
+    )
+    return {
+        "bank_code": body.bank_code,
+        "bank_name": bank_name,
+        "account_number_masked": mask_account(body.account_number),
+        "account_name": account_name,
+    }
+
+
 @router.post("", response_model=BeneficiaryOut, status_code=201)
 def create_beneficiary(
     request: Request,
     body: BeneficiaryCreate,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    provider: PaymentProvider = Depends(get_provider),
 ):
-    """Save a payout destination. Saving never moves money."""
+    """Save a payout destination using bank-verified details. Saving never moves money."""
     if _duplicate(db, user.id, body.bank_code, body.account_number):
         raise HTTPException(409, "This beneficiary is already saved")
-    b = Beneficiary(user_id=user.id, **body.model_dump())
+    bank_name, account_name = _resolve_beneficiary_details(
+        provider, body.bank_code, body.account_number
+    )
+    data = body.model_dump()
+    data["bank_name"] = bank_name
+    data["account_name"] = account_name
+    b = Beneficiary(user_id=user.id, **data)
     db.add(b)
     db.flush()
     log_action(
@@ -154,6 +236,7 @@ def update_beneficiary(
     body: BeneficiaryUpdate,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    provider: PaymentProvider = Depends(get_provider),
 ):
     b = get_owned(db, Beneficiary, beneficiary_id, user)
     data = body.model_dump(exclude_unset=True)
@@ -163,17 +246,22 @@ def update_beneficiary(
     bank_changed = (new_code, new_number) != (b.bank_code, b.account_number)
     if bank_changed and _duplicate(db, user.id, new_code, new_number, exclude_id=b.id):
         raise HTTPException(409, "This beneficiary is already saved")
+    verified_bank_name = verified_account_name = None
+    if bank_changed:
+        verified_bank_name, verified_account_name = _resolve_beneficiary_details(
+            provider, new_code, new_number
+        )
 
-    for field in ("name", "category", "bank_name", "bank_code", "account_number"):
+    for field in ("name", "category", "bank_code", "account_number"):
         if data.get(field) is not None:
             setattr(b, field, data[field])
     if "narration" in data:
         b.narration = data["narration"]
     if bank_changed:
-        b.account_name = data.get("account_name")  # must be re-confirmed
+        b.bank_name = verified_bank_name
+        b.account_name = verified_account_name
         b.recipient_code = None  # provider recipient must be recreated
-    elif "account_name" in data:
-        b.account_name = data["account_name"]
+    # account_name and bank_name are provider-owned fields; client values are ignored.
 
     log_action(
         db,

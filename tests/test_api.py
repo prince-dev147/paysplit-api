@@ -172,7 +172,7 @@ def test_beneficiary_masking_and_validation(client, db):
 
     r = client.patch(f"/beneficiaries/{b['id']}", json={"account_number": "0987654321"}, headers=h)
     assert r.status_code == 200
-    assert r.json()["account_name"] is None  # must be re-confirmed after bank details change
+    assert r.json()["account_name"] == "VERIFIED ACCOUNT NAME"
     assert r.json()["account_number_masked"] == "******4321"
 
 

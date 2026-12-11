@@ -18,6 +18,19 @@ class FakeProvider(FlutterwaveProvider):
         self.va_error: str | None = None  # "uncertain" | "refused"
         self.va_calls: list[dict] = []
 
+    def list_banks(self):
+        return [
+            {"code": "058", "name": "Test Bank"},
+            {"code": "044", "name": "Access Bank"},
+        ]
+
+    def resolve_account(self, bank_code: str, account_number: str) -> str:
+        if bank_code not in {"058", "044"}:
+            raise ProviderError("Unknown bank")
+        if account_number.endswith("0000"):
+            raise ProviderError("Account not found")
+        return "VERIFIED ACCOUNT NAME"
+
     def transfer(self, **kwargs):
         self.calls.append(kwargs)
         if self.uncertain:
